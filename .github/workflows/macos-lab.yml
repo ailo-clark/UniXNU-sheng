@@ -139,8 +139,8 @@ jobs:
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
+          key: sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -206,13 +206,16 @@ jobs:
         id: kernel-cache
         uses: actions/cache/restore@v4
         with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
-          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          key: ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-
           path: |
             ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
+
+      - name: Constrain UFS root to the provisioned unixnu partition
+        run: python3 device/scripts/select-unixnu-root.py
 
       - name: Prepare installation
         working-directory: UniXNU
@@ -239,6 +242,20 @@ jobs:
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
+
+      - name: Verify the built kernel carries the unixnu extent guard
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import mmap
+          import os
+          from pathlib import Path
+          kernel = Path(os.environ['WORK_DIR']) / 'kernel' / 'kernel.macho'
+          with kernel.open('rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
+              if image.find(b'unixnu GPT extent mismatch') < 0:
+                  raise SystemExit('Kernel is missing the unixnu partition guard; refusing to publish')
+          PY
 
       - name: Build root storage
         if: inputs.root_storage
@@ -272,7 +289,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
+          name: sheng-macos-27-${{ inputs.page_size }}-unixnu-gpt
           path: artifacts/
           compression-level: 0
           retention-days: 1
@@ -292,7 +309,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -305,7 +322,7 @@ jobs:
         if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          key: ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-${{ github.run_id }}
           path: |
             ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
