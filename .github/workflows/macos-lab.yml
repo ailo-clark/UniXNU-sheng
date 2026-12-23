@@ -140,7 +140,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           key: sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-
+          restore-keys: |
+            sheng-macos27-nativemetal-v2-unixnu-gpt-${{ inputs.page_size }}-${{ runner.os }}-
+            sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             NativeMetal/target
@@ -207,7 +209,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-${{ github.run_id }}
-          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-
+          restore-keys: |
+            ${{ steps.kernel-sdk.outputs.key }}-unixnu-gpt-
+            ${{ steps.kernel-sdk.outputs.key }}-
           path: |
             ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
