@@ -110,7 +110,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
@@ -235,6 +235,9 @@ jobs:
         id: build-images
         working-directory: device
         run: |
+          UEFI_REVISION=$(git -C ../uefi-sheng rev-parse HEAD)
+          test "$UEFI_REVISION" = f8cd5789f33614fabee0901fbb512b050efbaa58
+          echo "Building boot images with uefi-sheng $UEFI_REVISION"
           scripts/package.sh \
             --os macos-27 \
             --page-size "${{ inputs.page_size }}" \
@@ -328,85 +331,3 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
             ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
             ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
-
-  # Standalone 12 GB / 16 KiB Linux firmware package, with its original pinned refs.
-  firmware:
-    if: ${{ !inputs.export_build_inputs }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    env:
-      UNIXNU_PAGE_SIZE: '16384'
-      SHENG_RAM_GB: '12'
-      UNIXNU_FIRMWARE_DEFINES: SHENG_RAM_GB=12
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: device
-          submodules: recursive
-      - uses: actions/checkout@v4
-        with:
-          repository: UniXNU/UniXNU
-          ref: 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
-          path: UniXNU
-          submodules: recursive
-      - uses: actions/checkout@v4
-        with:
-          repository: UniXNU/uefi-sheng
-          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
-          path: uefi-sheng
-          submodules: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Install firmware tools
-        run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install clang-18 llvm-18 lld-18 device-tree-compiler mtools cmake ninja-build pkg-config libssl-dev uuid-dev libbrotli-dev nasm acpica-tools gcc-aarch64-linux-gnu
-          mkdir -p "$GITHUB_WORKSPACE/uefi-toolchain"
-          for tool in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
-            ln -s "$(command -v "$tool-18")" "$GITHUB_WORKSPACE/uefi-toolchain/$tool"
-          done
-          echo "CLANG_BIN=$GITHUB_WORKSPACE/uefi-toolchain/" >> "$GITHUB_ENV"
-          echo "$GITHUB_WORKSPACE/uefi-toolchain" >> "$GITHUB_PATH"
-      - name: Stage the official UEFIExtract A76 Linux build
-        run: |
-          curl --fail --location --retry 3 --silent --show-error https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip -o "$RUNNER_TEMP/uefiextract.zip"
-          (cd "$RUNNER_TEMP" && echo '1bee0a3556d47288a0cfbfb8f08ca791a35826686cf8fb998b5f2cefdc860619  uefiextract.zip' | sha256sum -c)
-          python3 -m zipfile -e "$RUNNER_TEMP/uefiextract.zip" "$RUNNER_TEMP/a76"
-          tool=$(find "$RUNNER_TEMP/a76" -type f -iname uefiextract -print -quit)
-          test -n "$tool"
-          tree=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree
-          install -Dm755 "$tool" "$tree/build/tools/uefiextract/uefiextract"
-      - name: Build project firmware for sheng 12 GB
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: UniXNU
-        run: |
-          python3 unixnu build package firmware -D ../device --os macos-27 --uefi ../uefi-sheng
-      - name: Export matching BootShim and firmware volume
-        run: |
-          build=uefi-sheng/Build/shengPkg/DEBUG_CLANGPDB
-          test "$(git -C uefi-sheng rev-parse HEAD)" = f8cd5789f33614fabee0901fbb512b050efbaa58
-          test "$(stat -c%s "$build/FV/SILICIUM_UEFI.fd")" -eq 3145728
-          mkdir -p sheng-12gb-firmware
-          cp "$build/FV/SILICIUM_UEFI.fd" sheng-12gb-firmware/
-          cp "$build/.unixnu-defines.json" sheng-12gb-firmware/defines.json
-          "${CLANG_BIN}clang" --target=aarch64-none-elf -c -DFD_BASE=0xA7100000 -DFD_SIZE=3145728 -DREQUIRES_KERNEL_HEADER=1 uefi-sheng/BootShim/BootShim.S -o "$RUNNER_TEMP/shim.o"
-          "${CLANG_BIN}llvm-objcopy" -O binary "$RUNNER_TEMP/shim.o" sheng-12gb-firmware/BootShim.bin
-          "${CLANG_BIN}llvm-nm" -n "$RUNNER_TEMP/shim.o" > sheng-12gb-firmware/BootShim.symbols
-          git -C UniXNU rev-parse HEAD > sheng-12gb-firmware/unixnu-revision.txt
-          git -C uefi-sheng rev-parse HEAD > sheng-12gb-firmware/uefi-revision.txt
-          (cd sheng-12gb-firmware && shasum -a 256 BootShim.bin SILICIUM_UEFI.fd > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sheng-12gb-uefi-f8cd5789
-          path: sheng-12gb-firmware/
-          if-no-files-found: error
-          retention-days: 2
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: sheng-12gb-firmware-logs
-          path: UniXNU/out/sheng/**/logs/*.log
-          if-no-files-found: ignore
-          retention-days: 2
