@@ -6,6 +6,8 @@ name: package
 # identity on first boot) and default account unixnu/password when secrets are unset.
 
 on:
+  push:
+    branches: ["codex/v1.0.0-unixnu-ab"]
   workflow_dispatch:
     inputs:
       os:
@@ -22,15 +24,15 @@ on:
         description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "12gb"
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
-        default: ""
+        default: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
-        default: true
+        default: false
       data_size_gib:
         description: "Optional Data partition size in GiB (empty: board.toml default)"
         type: string
@@ -50,6 +52,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
@@ -57,6 +60,7 @@ concurrency:
 
 jobs:
   package:
+    if: github.event_name == 'workflow_dispatch' || github.event.before == '57c106525f340cb869d4f6f98501bc7a1fcbc054'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -65,11 +69,17 @@ jobs:
       - name: resolve refs and build paths
         id: refs
         env:
-          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref || '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009' }}
           BRANCH_NAME: ${{ github.ref_name }}
-          OS_INPUT: ${{ inputs.os }}
-          PAGE_INPUT: ${{ inputs.page_size }}
+          OS_INPUT: ${{ inputs.os || 'macos' }}
+          PAGE_INPUT: ${{ inputs.page_size || '16k' }}
+          RAM_INPUT: ${{ inputs.ram || '12gb' }}
+          INIT_DATA: ${{ inputs.init_data || false }}
         run: |
+          if [[ "$OS_INPUT/$PAGE_INPUT/$RAM_INPUT/$INIT_DATA" != "macos/16k/12gb/false" ]]; then
+            echo "::error::This comparison requires macos, 16k, 12gb, and init_data=false"
+            exit 1
+          fi
           resolve_ref() {
             local repo="$1"
             local override="$2"
@@ -239,42 +249,22 @@ jobs:
           path: UniXNU/.cache/apple-auth-deps
           key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-${{ inputs.os }}
 
-      - uses: actions/cache/restore@v4
-        id: data-cache
-        if: steps.refs.outputs.uses_seed == 'true'
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+      - name: Constrain UFS root to the existing unixnu partition
+        run: python3 device/scripts/select-unixnu-root.py
 
-      - name: prepare preserved Data seed
-        if: steps.refs.outputs.uses_seed == 'true'
+      - name: Restore the installed macOS Data seed
         env:
-          INIT_DATA: ${{ inputs.init_data }}
+          GH_TOKEN: ${{ github.token }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request
-          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
-          path = pathlib.Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
-          url = (inputs.get('data_seed_url') or '').strip()
-          digest = (inputs.get('data_seed_sha256') or '').strip().lower()
-          if url:
-              print('::add-mask::' + url)
-              if not url.startswith('https://') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-                  raise SystemExit('A seed URL requires HTTPS and its SHA-256')
-              with urllib.request.urlopen(url, timeout=120) as source:
-                  data = source.read(64 * 1024 * 1024 + 1)
-              if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
-                  raise SystemExit('Seed size or SHA-256 mismatch')
-              if path.exists() and path.read_bytes() != data:
-                  raise SystemExit('Saved seed differs; preserve and inspect it instead of replacing this installation')
-              path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_bytes(data)
-          if not path.is_file() and os.environ['INIT_DATA'] != 'true':
-              raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
-          PY
+          seed="$WORK_DIR/runtime/data.dbr"
+          mkdir -p "$(dirname "$seed")"
+          # Stop reading the original archive after extracting its seed.
+          (
+            set +o pipefail
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17709691095/zip" | /usr/bin/tar -xqOf - data.dbr
+          ) > "$seed"
+          echo "61fe71e1094f5a83e8b10052187dcae72c43e729939939c1d4805691ebb9ba3b  $seed" | shasum -a 256 -c -
 
       - name: package
         working-directory: device
@@ -284,9 +274,9 @@ jobs:
           UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
           GITHUB_TOKEN: ${{ github.token }}
           INIT_DATA: ${{ inputs.init_data }}
-          OS_PROFILE: ${{ inputs.os }}
+          OS_PROFILE: ${{ inputs.os || 'macos' }}
           PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
-          RAM_TARGET: ${{ inputs.ram }}
+          RAM_TARGET: ${{ inputs.ram || '12gb' }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
@@ -306,28 +296,35 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
-      - uses: actions/cache/save@v4
-        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+      - name: Verify the comparison image
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
 
-      - name: installation seed backup
-        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          output = Path(os.environ['WORK_DIR'])
+          manifest = json.loads((output / 'package.manifest.json').read_text())
+          runtime = manifest['runtime']
+          if runtime['inputs'].get('data_ramdisk') != '61fe71e1094f5a83e8b10052187dcae72c43e729939939c1d4805691ebb9ba3b':
+              raise SystemExit('The packaged Data seed differs from the installed seed')
+          if runtime['data_volume_uuid'].upper() != '814D34B2-74E2-4407-B40C-3E8B1F02CA1A':
+              raise SystemExit('The packaged Data UUID differs from the installed UUID')
+          if manifest['revisions']['package:main'] != '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009':
+              raise SystemExit('The core checkout differs from the pinned baseline')
+          if b'unixnu GPT extent mismatch' not in (output / 'kernel/kernel.macho').read_bytes():
+              raise SystemExit('The kernel is missing the unixnu GPT guard')
+          if not (output / 'boot/boot-12gb.img').is_file():
+              raise SystemExit('Missing the 12 GB boot image')
+          print('Verified the installed Data seed, Data UUID, core revision, unixnu GPT guard, and 12 GB image.')
+          PY
 
       - name: images
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
+          name: images-macos-16k-12gb-v1.0.0-unixnu-ab
           retention-days: 1
           if-no-files-found: error
           path: |
