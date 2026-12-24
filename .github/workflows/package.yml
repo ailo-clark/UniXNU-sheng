@@ -1,22 +1,49 @@
 name: package
 
-# One-time boot build with a newly initialized Data seed.
+# scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
+# and uefi-sheng checkouts beside it. This branch creates a fresh macOS installation
+# seed from UNIXNU_LAB_PASSWORD each time and encrypts its Actions artifact.
 
 on:
-  push:
-    branches: [codex/v1.0.0-unixnu-ab]
   workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["macos", "27", "26", "17"]
+        default: "macos"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default for macos/27; 4k optional or required for 26/17)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "12gb"
+      unixnu_ref:
+        description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
+        type: string
+        default: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+      data_size_gib:
+        description: "Optional Data partition size in GiB (empty: board.toml default)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-macos-16k
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
   cancel-in-progress: true
 
 jobs:
   package:
-    if: github.event_name == 'workflow_dispatch' || github.event.before == '32f6c9b284fc7ec2f1a93870dc22d854a06286f3'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -25,11 +52,16 @@ jobs:
       - name: resolve refs and build paths
         id: refs
         env:
-          INPUT_UNIXNU_REF: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref || '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009' }}
           BRANCH_NAME: ${{ github.ref_name }}
-          OS_INPUT: macos
-          PAGE_INPUT: 16k
+          OS_INPUT: ${{ inputs.os || 'macos' }}
+          PAGE_INPUT: ${{ inputs.page_size || '16k' }}
+          RAM_INPUT: ${{ inputs.ram || '12gb' }}
         run: |
+          if [[ "$OS_INPUT/$PAGE_INPUT/$RAM_INPUT" != "macos/16k/12gb" ]]; then
+            echo "::error::This AB branch requires macos, 16k, and 12gb"
+            exit 1
+          fi
           resolve_ref() {
             local repo="$1"
             local override="$2"
@@ -50,24 +82,20 @@ jobs:
             macos)
               OS_DIR="macos-27.3-26C5035r"
               CFG_DIR=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
-              USES_SEED="true"
               ;;
             27)
               OS_DIR="ipados-27.0.1-24A446"
               CFG_DIR=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "sheng_ipados27_4k" || echo "sheng_ipados27")
-              USES_SEED="true"
               ;;
             26)
               OS_DIR="ipados-26.2-23F84"
               CFG_DIR="sheng_ipados26"
               EFFECTIVE_PAGE="4k"
-              USES_SEED="false"
               ;;
             17)
               OS_DIR="ipados-17.0-21A5248v"
               CFG_DIR="sheng"
               EFFECTIVE_PAGE="4k"
-              USES_SEED="false"
               ;;
           esac
           {
@@ -76,7 +104,6 @@ jobs:
             echo "os_dir=$OS_DIR"
             echo "cfg_dir=$CFG_DIR"
             echo "effective_page=$EFFECTIVE_PAGE"
-            echo "uses_seed=$USES_SEED"
             echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
           } >> "$GITHUB_OUTPUT"
 
@@ -169,12 +196,21 @@ jobs:
       - name: platform seed
         id: seed-key
         env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
           SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
-          SEED="${SECRET_SEED:-00000001}"
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
           if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo "::error::UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits"
+            echo 'unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits' >&2
             exit 1
+          fi
+          if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "data_size_gib must be a positive integer GiB, got '$INPUT_DATA_GIB'" >&2
+            exit 1
+          fi
+          if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
+            echo "::notice::Using public default platform seed 00000001 (aks-data-identity=2 generates a unique AKS identity per device on first boot)."
           fi
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
 
@@ -195,16 +231,28 @@ jobs:
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
           UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
           GITHUB_TOKEN: ${{ github.token }}
+          OS_PROFILE: ${{ inputs.os || 'macos' }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram || '12gb' }}
         run: |
-          if [[ -z "$UNIXNU_LAB_PASSWORD" ]]; then
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             echo "::error::Set the GitHub Actions secret UNIXNU_LAB_PASSWORD"
             exit 1
           fi
-          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native \
-            --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          args=(
+            --os "$OS_PROFILE"
+            --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+            --init-data
+          )
+          scripts/package.sh "${args[@]}"
 
-      - name: Verify and encrypt the 12 GB boot image
+      - name: Verify and encrypt the package
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -222,11 +270,7 @@ jobs:
               digest = hashlib.file_digest(seed, 'sha256').hexdigest()
           if runtime['inputs'].get('data_ramdisk') != digest:
               raise SystemExit('The packaged Data seed differs from the generated file')
-          if digest == '61fe71e1094f5a83e8b10052187dcae72c43e729939939c1d4805691ebb9ba3b':
-              raise SystemExit('The build reused the previous Data seed')
           uuid = UUID(runtime['data_volume_uuid'])
-          if str(uuid).upper() == '814D34B2-74E2-4407-B40C-3E8B1F02CA1A':
-              raise SystemExit('The build reused the previous Data volume UUID')
           if manifest['revisions']['package:main'] != '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009':
               raise SystemExit('The core checkout differs from the pinned baseline')
           if b'unixnu GPT extent mismatch' not in (output / 'kernel/kernel.macho').read_bytes():
@@ -262,14 +306,17 @@ jobs:
           eQf2ltvktzSPtt16H0FfAdARPtfqhjgVpgtdLnyeDWEg6ZzWUA==
           -----END CERTIFICATE-----
           CERTIFICATE
+          bundle="$RUNNER_TEMP/unixnu-package.tar"
+          tar -C "$WORK_DIR" -cf "$bundle" \
+            boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json
           "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm \
-            -outform DER -in "$boot" -out "$RUNNER_TEMP/boot-12gb.img.cms" "$RUNNER_TEMP/unixnu-recipient.pem"
+            -outform DER -in "$bundle" -out "$bundle.cms" "$RUNNER_TEMP/unixnu-recipient.pem"
 
-      - name: Upload encrypted boot image
+      - name: images
         uses: actions/upload-artifact@v4
         with:
-          name: boot-12gb-macos-16k-v1.0.0-unixnu-fresh
+          name: images-macos-16k-12gb-v1.0.0-unixnu-ab
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
-          path: ${{ runner.temp }}/boot-12gb.img.cms
+          path: ${{ runner.temp }}/unixnu-package.tar.cms
