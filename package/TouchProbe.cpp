@@ -44,8 +44,6 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" {
 char native_touch_rows[4][120];
 char native_touch_trace[8][120];
-char native_touch_boot_ab[1792];
-uint32_t native_touch_boot_ab_ready;
 volatile uint32_t native_touch_loop_step;
 volatile uint32_t native_touch_stage_req, native_touch_stage_done, native_touch_step, native_touch_frames,
     native_touch_valid, native_touch_contacts, native_touch_hid_reports;
@@ -151,7 +149,6 @@ struct Session {
     uint8_t *tx = nullptr, *rx = nullptr, *frame = nullptr;
     int16_t *matrix = nullptr;       // 4.8 KB touch matrix (heap: kernel thread stacks are 16 KiB)
     struct nvt_chip chip;
-    struct nvt_map stockMap;
     struct nvt_bus bus;
     struct nvt_touch_core *core = nullptr;
     uint32_t vals[40];
@@ -213,65 +210,6 @@ struct Out {
     }
     void hex(uint8_t v) {add("%02x", v);}
 };
-
-constexpr uint32_t kSingleEventBuffer = 0x125800;
-constexpr uint32_t kStockCascadeEventBuffer = 0x11C400;
-constexpr uint32_t kResetCompleteOffset = 0x60;
-
-Out bootABText() {
-    return {native_touch_boot_ab, sizeof native_touch_boot_ab, strlen(native_touch_boot_ab)};
-}
-
-void publishBootAB() {
-    __atomic_store_n(&native_touch_boot_ab_ready, 1u, __ATOMIC_RELEASE);
-}
-
-void startBootAB(const Session &s, int identifyRc) {
-    const auto &chip = s.chip;
-    Out out = bootABText();
-    out.add("[touch ab] identify=%d id=", static_cast<unsigned>(identifyRc));
-    for (uint8_t byte : chip.id) out.hex(byte);
-    out.add(" cascade=%u spi-mode=%u", static_cast<unsigned>(chip.cascade), s.modeUsed);
-    out.add(" spi-hz=%u\n", static_cast<unsigned>(s.actualHz));
-}
-
-void bootABState(Out &out, struct nvt_chip &chip, uint32_t eventBuffer) {
-    uint8_t state[5] = {};
-    const uint32_t address = eventBuffer + kResetCompleteOffset;
-    const int rc = nvt_read(&chip, address, state, sizeof state);
-    out.add(" reset[%06x] rc=%d:", address, static_cast<unsigned>(rc));
-    if (!rc) for (uint8_t byte : state) out.hex(byte);
-}
-
-int runBootVariant(Session &s, const struct nvt_fw &fw, char variant) {
-    auto &chip = s.chip;
-    const int rc = nvt_download_firmware(&chip, &fw);
-    Out out = bootABText();
-    out.add("[touch ab] %c rc=%d", static_cast<unsigned>(variant), static_cast<unsigned>(rc));
-    out.add(" event=%06x stock-crc=%u", chip.map->event_buf, static_cast<unsigned>(chip.stock_boot_crc));
-    out.add(" attempt=%u stage=%u", chip.dl_attempt, chip.dl_stage);
-    out.add(" polls=%u auto-copy=%02x polled=", chip.dl_polls, chip.dl_wait_value);
-    for (uint8_t byte : chip.dl_reset_state) out.hex(byte);
-    bootABState(out, chip, kSingleEventBuffer);
-    bootABState(out, chip, kStockCascadeEventBuffer);
-    out.add("\n");
-
-    const int crcRc = chip.crc_valid ? 0 : nvt_read_bld_crc(&chip, &fw);
-    out.add("[touch ab] %c crc-rc=%d", static_cast<unsigned>(variant), static_cast<unsigned>(crcRc));
-    if (!crcRc) {
-        out.add(" flags=%02x", chip.crc_flags);
-        out.add(" ILM bin=%08x golden=%08x", chip.crc_bin[0], chip.crc_golden[0]);
-        out.add(" actual=%08x", chip.crc_result[0]);
-        out.add(" DLM bin=%08x golden=%08x", chip.crc_bin[1], chip.crc_golden[1]);
-        out.add(" actual=%08x", chip.crc_result[1]);
-    }
-    if (chip.sram_valid) {
-        out.add(" ILM SRAM bad=%u first=%d", chip.sram_bad[0], static_cast<unsigned>(chip.sram_first_bad[0]));
-        out.add(" DLM SRAM bad=%u first=%d", chip.sram_bad[1], static_cast<unsigned>(chip.sram_first_bad[1]));
-    }
-    out.add("\n");
-    return rc;
-}
 
 void traceRows(const Session &s) {
     for (unsigned r = 0; r < 2; ++r) {
@@ -904,46 +842,24 @@ static void touchThread(void *, wait_result_t) {
             rows(*s);
             if (forced < 4) break;
         }
-        startBootAB(*s, r);
-        if (r) {publishBootAB(); fail(7, r); rows(*s); break;}
+        if (r) {fail(7, r); rows(*s); break;}
         native_touch_stage_done = 3;
         rows(*s);
-        if (stage < 4) {publishBootAB(); break;}
-        if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {
-            bootABText().add("[touch ab] firmware missing\n");
-            publishBootAB();
-            fail(8, -2);
-            break;
-        }
+        if (stage < 4) break;
+        if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {fail(8, -2); break;}
         mark(*s, 8);
         struct nvt_fw fw;
         r = nvt_fw_parse(&fw, native_touch_firmware, native_touch_firmware_size);
-        if (r) {
-            bootABText().add("[touch ab] parse rc=%d\n", static_cast<unsigned>(r));
-            publishBootAB();
-            fail(8, r);
-            break;
-        }
+        if (r) {fail(8, r); break;}
         s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
         s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
         mark(*s, 9);
         s->chip.reset_retries = 60;   // vendor: 10 polls of 10 ms; longer here to tell "slow" from "never"
-        r = runBootVariant(*s, fw, 'A');
-        if (r) {
-            s->stockMap = *s->chip.map;
-            s->stockMap.event_buf = s->chip.cascade ? kStockCascadeEventBuffer : kSingleEventBuffer;
-            s->chip.map = &s->stockMap;
-            s->chip.stock_boot_crc = 1;
-            r = runBootVariant(*s, fw, 'B');
-        } else {
-            bootABText().add("[touch ab] B skipped: A reached firmware ready\n");
-        }
-        if (r) {publishBootAB(); fail(9, r); rows(*s); break;}
+        r = nvt_download_firmware(&s->chip, &fw);
+        if (r) {fail(9, r); rows(*s); break;}
         mark(*s, 10);
-        struct nvt_fw_info info = {};
+        struct nvt_fw_info info;
         r = nvt_start_scanning(&s->chip, &info);
-        bootABText().add("[touch ab] scan rc=%d fw=%02x\n", static_cast<unsigned>(r), info.fw_ver);
-        publishBootAB();
         s->vals[18] = info.fw_ver;
         s->vals[19] = info.pid;
         s->vals[20] = info.x_num;

@@ -85,19 +85,6 @@ static const char d_awdl_rxcfg[] BDE_DC = "AWDL receive-ring test variant";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
-// Immutable snapshot of both cold-start paths after the touch startup thread publishes it.
-extern char native_touch_boot_ab[] __attribute__((weak_import));
-extern uint32_t native_touch_boot_ab_ready __attribute__((weak_import));
-static int unixnu_touch_boot_ab SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  if (!&native_touch_boot_ab || !&native_touch_boot_ab_ready ||
-      !__atomic_load_n(&native_touch_boot_ab_ready, __ATOMIC_ACQUIRE)) return ENOENT;
-  return SYSCTL_OUT(req, native_touch_boot_ab, strlen(native_touch_boot_ab) + 1);
-}
-static const char d_touch_boot_ab[] BDE_DC = "Cold-start touch firmware A/B results";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_boot_ab, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_touch_boot_ab, "A", d_touch_boot_ab);
-
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
 // controller sends one about every 1.5 s. Without one in that time the previous snapshot is returned with fresh=0, or ENOENT when
@@ -684,8 +671,6 @@ extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) _
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
 extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
-extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
-extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
@@ -1627,10 +1612,6 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ufs[] BL_DC_STR = "[ufs] %s\n";
       DD_PUT(f_ufs, urow);
     }
-  }
-  if (&native_data_persist_state && &native_data_persist_header) {
-    static const char f_persistence[] BL_DC_STR = "[data persist] state=%u header=%u\n";
-    DD_PUT(f_persistence, native_data_persist_state, native_data_persist_header);
   }
   if (&native_touch_stage_done) {
     static const char f_touch[] BL_DC_STR =

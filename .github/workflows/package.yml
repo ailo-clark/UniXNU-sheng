@@ -1,18 +1,49 @@
 name: package
 
-# One diagnostic package run with a disposable Data template.
-# The installed seed is inserted and verified on the Windows host.
+# scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
+# and uefi-sheng checkouts beside it. This branch creates a fresh macOS installation
+# seed from UNIXNU_LAB_PASSWORD each time and encrypts its Actions artifact.
 
 on:
-  push:
-    branches: [codex/v1.0.0-unixnu-ab]
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["macos", "27", "26", "17"]
+        default: "macos"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default for macos/27; 4k optional or required for 26/17)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "12gb"
+      unixnu_ref:
+        description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
+        type: string
+        default: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+      data_size_gib:
+        description: "Optional Data partition size in GiB (empty: board.toml default)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  cancel-in-progress: true
+
 jobs:
   package:
-    if: github.event.before == 'c7b5c675855732d56a3f1a8d0b5f9a6f1aee977f'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -21,11 +52,16 @@ jobs:
       - name: resolve refs and build paths
         id: refs
         env:
-          INPUT_UNIXNU_REF: "24d4779e28a6536f18d42bdcb1ea5ce8f5a09009"
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref || '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009' }}
           BRANCH_NAME: ${{ github.ref_name }}
-          OS_INPUT: macos
-          PAGE_INPUT: "16k"
+          OS_INPUT: ${{ inputs.os || 'macos' }}
+          PAGE_INPUT: ${{ inputs.page_size || '16k' }}
+          RAM_INPUT: ${{ inputs.ram || '12gb' }}
         run: |
+          if [[ "$OS_INPUT/$PAGE_INPUT/$RAM_INPUT" != "macos/16k/12gb" ]]; then
+            echo "::error::This AB branch requires macos, 16k, and 12gb"
+            exit 1
+          fi
           resolve_ref() {
             local repo="$1"
             local override="$2"
@@ -40,7 +76,7 @@ jobs:
             fi
           }
           UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF="60018118a0ca668852f2dfb896ca17b0f2a80468"
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -92,17 +128,6 @@ jobs:
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: false
-
-      - name: Apply the stock touch boot A/B protocol
-        run: |
-          test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = 3a7a0be1334fbebaea5081400e2d5481de4a26b4
-          git -C device/drivers/ShengNovatekTouch apply "$GITHUB_WORKSPACE/device/scripts/touch-boot-ab.patch"
-
-      - name: Check the diagnostic sources before building
-        run: |
-          grep -Fq '[data persist]' device/package/BootDiagExport.c
-          grep -Fq 'unixnu_touch_boot_ab' device/package/BootDiagExport.c
-          grep -Fq '[touch ab]' device/package/TouchProbe.cpp
 
       - name: select Xcode
         run: |
@@ -168,39 +193,66 @@ jobs:
           done
           [ "$ok" = 1 ]
 
-      - name: Set the disposable template UUID
+      - name: platform seed
+        id: seed-key
+        env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import ast
-
-          path = Path('UniXNU/scripts/unixnu/runtime.py')
-          source = path.read_text()
-          first = source.index('        seed_cmd = [sys.executable, ctx.tree / seed_tool, os_image, seed,')
-          last = source.index('        if init and os.geteuid() == 0:', first)
-          builder = (
-              "        seed_cmd = [sys.executable, ctx.tree / seed_tool, os_image, seed, "
-              "'--gib', str(data_gib), '--volume-uuid', '33B00208-AE47-4361-8DD9-439C7729F7B2']\n"
-              "        seed_input = None\n"
-          )
-          updated = source[:first] + builder + source[last:]
-          ast.parse(updated)
-          path.write_text(updated)
-          PY
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits' >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "data_size_gib must be a positive integer GiB, got '$INPUT_DATA_GIB'" >&2
+            exit 1
+          fi
+          if [ -z "$INPUT_SEED" ] && [ -z "$SECRET_SEED" ]; then
+            echo "::notice::Using public default platform seed 00000001 (aks-data-identity=2 generates a unique AKS identity per device on first boot)."
+          fi
+          echo "seed=$SEED" >> "$GITHUB_OUTPUT"
 
       - name: Constrain UFS root to the existing unixnu partition
         run: python3 device/scripts/select-unixnu-root.py
 
+      - name: Require a fresh build directory
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          if [[ -e "$WORK_DIR/runtime/data.dbr" ]]; then
+            echo "::error::Unexpected existing Data seed"
+            exit 1
+          fi
+
       - name: package
         working-directory: device
         env:
-          UNIXNU_UNIQUE_CHIP_ID: "00000001"
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
           GITHUB_TOKEN: ${{ github.token }}
+          OS_PROFILE: ${{ inputs.os || 'macos' }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram || '12gb' }}
         run: |
-          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native \
-            --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            echo "::error::Set the GitHub Actions secret UNIXNU_LAB_PASSWORD"
+            exit 1
+          fi
+          args=(
+            --os "$OS_PROFILE"
+            --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+            --init-data
+          )
+          scripts/package.sh "${args[@]}"
 
-      - name: Verify the diagnostic boot template
+      - name: Verify and encrypt the package
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -209,6 +261,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from uuid import UUID
 
           output = Path(os.environ['WORK_DIR'])
           manifest = json.loads((output / 'package.manifest.json').read_text())
@@ -216,25 +269,54 @@ jobs:
           with (output / 'runtime/data.dbr').open('rb') as seed:
               digest = hashlib.file_digest(seed, 'sha256').hexdigest()
           if runtime['inputs'].get('data_ramdisk') != digest:
-              raise SystemExit('Expected only the disposable build template on the runner')
-          if runtime['data_volume_uuid'].upper() != '33B00208-AE47-4361-8DD9-439C7729F7B2':
-              raise SystemExit('The kernel Data UUID differs from the installed volume')
+              raise SystemExit('The packaged Data seed differs from the generated file')
+          uuid = UUID(runtime['data_volume_uuid'])
           if manifest['revisions']['package:main'] != '24d4779e28a6536f18d42bdcb1ea5ce8f5a09009':
               raise SystemExit('The core checkout differs from the pinned baseline')
-          kernel = (output / 'kernel/kernel.macho').read_bytes()
-          for message in (b'unixnu GPT extent mismatch', b'[touch ab]', b'unixnu_touch_boot_ab', b'[data persist]'):
-              if message not in kernel:
-                  raise SystemExit(f'Missing diagnostic or partition guard: {message!r}')
-          print('Verified the disposable template, installed Data UUID, diagnostics and unixnu GPT guard.')
+          if b'unixnu GPT extent mismatch' not in (output / 'kernel/kernel.macho').read_bytes():
+              raise SystemExit('The kernel is missing the unixnu GPT guard')
+          print(f'Fresh data.dbr SHA-256: {digest}')
+          print(f'Fresh Data volume UUID: {uuid}')
           PY
-          test -s "$WORK_DIR/boot/boot-12gb.img"
-          shasum -a 256 "$WORK_DIR/boot/boot-12gb.img"
+          boot="$WORK_DIR/boot/boot-12gb.img"
+          test -s "$boot"
+          shasum -a 256 "$boot"
+          cat > "$RUNNER_TEMP/unixnu-recipient.pem" <<'CERTIFICATE'
+          -----BEGIN CERTIFICATE-----
+          MIID4TCCAkkCFFZ+9X1LF1q/QyEXtkTyoGtULiGwMA0GCSqGSIb3DQEBCwUAMC0x
+          KzApBgNVBAMMIlVuaVhOVSBBQiBidWlsZCBhcnRpZmFjdCByZWNpcGllbnQwHhcN
+          MjYxMjI0MDMwMjM5WhcNMzYxMjIxMDMwMjM5WjAtMSswKQYDVQQDDCJVbmlYTlUg
+          QUIgYnVpbGQgYXJ0aWZhY3QgcmVjaXBpZW50MIIBojANBgkqhkiG9w0BAQEFAAOC
+          AY8AMIIBigKCAYEAtJYOoE2+poA7EqwRbe1voKkaYVPoWLsYqFgz9YBlathVHzCH
+          Cvks0usQS4VRmtrmr/DRY+HFDSwHR13QgqdlW2bXnMus8rnx9v7AAlZ3cN0wH8zT
+          ffuoU2Kjtk15xM45gK/FIxUXuNpTe0GjQXWqFh5pR7bp9tlHyvmkbYtMZlMo9og1
+          iPLeepADgal1b+nFn7LwxBtVOnLxbO9j7x+5psJNfAYHHaHYZtAsxWRBPtcXz3HU
+          /AVWp+M4l685W7EG1XBDyFjjNJ0AK80Hhne8CA5wsWB9fOrkHvw/ZglVVt6i03ff
+          4fHeE9SpmQz1UXyexNOY8r8XsgmwXYJGMpuL0J3nNpUC7gp13rqdk65jxwQw4ehm
+          uZ1hL8Ck153AcsA3qJF8NAVuyEo7OHGmSRYtBwsXefiMAZejFe/ZNqfPNYpBrZuP
+          r5wdFK5hS79s0H+DvOZlY7xI5MvHPX9EC/m55cbsW9/iLl55ZAfJGJ4/IeoD4Epe
+          oQgaeBWkCAqVt7HRAgMBAAEwDQYJKoZIhvcNAQELBQADggGBAEsZyx3Wyo1nh+r5
+          m//f6DRMq2TpOoRTaYbrdYrUlEVlZZKaC3fxw6niU+I/sWflq3tw6KITji9OO6C2
+          R11trA/KU0G8J7XJgO37bawMGLTZH/TIgCrkL0GeyZxY9aoy9iDDweYS6NYSmbe6
+          wM8nnmwjJ5ojrMHF09qgwCXIqYGZ+mfxbWKm7BpeCV6yhJelzyx1kNMLFeNHs+Lj
+          OVrFGrUDa0bgrz7UrhSBwf8YmXlrU18VWV4llr15N43fSAvNPfwExelyWf0kzhF3
+          XtKRYuaaN0iGKIIBi2s7osg1bxeaMTYoO9Ym229sPGi349yesSfTsuroIk0rTbm6
+          TTBqIdKkWaIezxX67a6sSvi59rY77mJocf2HYII9SA3kM+1mj6zbd6hUqpNpUGs5
+          +iTz5V6xvypU4jyfyseG5Zvlw6GyLSPOneBDwr8vpDI9o7Lzjaqk8uHpvY3NKQky
+          eQf2ltvktzSPtt16H0FfAdARPtfqhjgVpgtdLnyeDWEg6ZzWUA==
+          -----END CERTIFICATE-----
+          CERTIFICATE
+          bundle="$RUNNER_TEMP/unixnu-package.tar"
+          tar -C "$WORK_DIR" -cf "$bundle" \
+            boot/boot-12gb.img payload/payload.img kernel/kernel.macho package.manifest.json
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-gcm \
+            -outform DER -in "$bundle" -out "$bundle.cms" "$RUNNER_TEMP/unixnu-recipient.pem"
 
-      - name: Upload the one diagnostic boot template
+      - name: images
         uses: actions/upload-artifact@v4
         with:
-          name: boot-template-12gb-macos-16k-v1.0.0-unixnu-touch-ab
+          name: images-macos-16k-12gb-v1.0.0-unixnu-ab
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
-          path: ${{ steps.refs.outputs.work_dir }}/boot/boot-12gb.img
+          path: ${{ runner.temp }}/unixnu-package.tar.cms
