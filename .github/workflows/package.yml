@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   package:
-    if: github.event.before == '61fd2811d4178d4cdbe8d57671796b2cd1156d6f'
+    if: github.event.before == '076ce52b3cb63fa36b645776ba95bee88c7cc29a'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -187,7 +187,8 @@ jobs:
             if content=$(gh api -X GET "repos/$GITHUB_REPOSITORY/contents/$handoff" \
                 -f ref="$SEED_BRANCH" --jq .content 2>/dev/null); then
               printf '%s' "$content" | tr -d '\n' | /usr/bin/base64 -D > "$seed_dir/wrapped-message-key.hex"
-              if grep -Eq '^[a-fA-F0-9]{768}$' "$seed_dir/wrapped-message-key.hex"; then
+              wrapped_key=$(cat "$seed_dir/wrapped-message-key.hex")
+              if [[ ${#wrapped_key} -eq 768 && "$wrapped_key" != *[!0-9a-fA-F]* ]]; then
                 break
               fi
               echo "::error::Invalid wrapped seed input key"
