@@ -684,6 +684,8 @@ extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) _
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
 extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
+extern volatile uint32_t native_data_persist_header __attribute__((weak_import));
 extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
@@ -1625,6 +1627,10 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ufs[] BL_DC_STR = "[ufs] %s\n";
       DD_PUT(f_ufs, urow);
     }
+  }
+  if (&native_data_persist_state && &native_data_persist_header) {
+    static const char f_persistence[] BL_DC_STR = "[data persist] state=%u header=%u\n";
+    DD_PUT(f_persistence, native_data_persist_state, native_data_persist_header);
   }
   if (&native_touch_stage_done) {
     static const char f_touch[] BL_DC_STR =

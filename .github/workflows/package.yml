@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   package:
-    if: github.event.before == 'eff30ca8f5f0aa1ea73924427be45d6847046a07'
+    if: github.event.before == 'c7b5c675855732d56a3f1a8d0b5f9a6f1aee977f'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -97,6 +97,12 @@ jobs:
         run: |
           test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = 3a7a0be1334fbebaea5081400e2d5481de4a26b4
           git -C device/drivers/ShengNovatekTouch apply "$GITHUB_WORKSPACE/device/scripts/touch-boot-ab.patch"
+
+      - name: Check the diagnostic sources before building
+        run: |
+          grep -Fq '[data persist]' device/package/BootDiagExport.c
+          grep -Fq 'unixnu_touch_boot_ab' device/package/BootDiagExport.c
+          grep -Fq '[touch ab]' device/package/TouchProbe.cpp
 
       - name: select Xcode
         run: |
