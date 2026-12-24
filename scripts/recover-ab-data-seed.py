@@ -30,19 +30,28 @@ def rewrap(directory):
     if len(recipients) != 1 or recipients[0].name != 'ktri':
         raise ValueError('Expected a single RSA key-transport recipient')
     recipient = recipients[0].chosen
-    if recipient['key_encryption_algorithm']['algorithm'].native != 'rsa':
+    if recipient['key_encryption_algorithm']['algorithm'].dotted != '1.2.840.113549.1.1.1':
         raise ValueError('Unexpected original key-transport algorithm')
 
     _, _, der = pem.unarmor((directory / 'runner-recipient.pem').read_bytes())
     certificate = x509.Certificate.load(der)
-    recipient['rid'] = cms.RecipientIdentifier(name='issuer_and_serial_number', value={
-        'issuer': certificate.issuer,
-        'serial_number': certificate.serial_number,
-    })
     key = bytes.fromhex((directory / 'wrapped-message-key.hex').read_text())
     if len(key) != 384:
         raise ValueError('The runner RSA key wrap has the wrong length')
-    recipient['encrypted_key'] = key
+    new_recipient = cms.KeyTransRecipientInfo({
+        'version': recipient['version'],
+        'rid': cms.RecipientIdentifier(name='issuer_and_serial_number', value={
+            'issuer': certificate.issuer,
+            'serial_number': certificate.serial_number,
+        }),
+        'key_encryption_algorithm': recipient['key_encryption_algorithm'],
+        'encrypted_key': key,
+    })
+    content = envelope['content']
+    content['recipient_infos'] = cms.RecipientInfos([
+        cms.RecipientInfo(name='ktri', value=new_recipient),
+    ])
+    envelope['content'] = content
     (directory / 'boot-for-runner.cms').write_bytes(envelope.dump())
 
 

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   package:
-    if: github.event.before == 'fae7afd4274e2750cbe590ce8ea798c64af12c6e'
+    if: github.event.before == '61fd2811d4178d4cdbe8d57671796b2cd1156d6f'
     runs-on: macos-26
     timeout-minutes: 360
     env:
