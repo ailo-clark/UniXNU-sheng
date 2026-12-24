@@ -6,8 +6,6 @@ name: package
 # identity on first boot) and default account unixnu/password when secrets are unset.
 
 on:
-  push:
-    branches: ["codex/v1.0.0-unixnu-ab"]
   workflow_dispatch:
     inputs:
       os:
@@ -60,7 +58,6 @@ concurrency:
 
 jobs:
   package:
-    if: github.event_name == 'workflow_dispatch' || github.event.before == '57c106525f340cb869d4f6f98501bc7a1fcbc054'
     runs-on: macos-26
     timeout-minutes: 360
     env:
