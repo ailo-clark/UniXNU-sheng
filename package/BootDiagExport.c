@@ -670,7 +670,10 @@ extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
+extern volatile uint32_t native_touch_stage_req __attribute__((weak_import));
 extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
+extern volatile uint32_t native_touch_step __attribute__((weak_import));
+extern char native_touch_trace[8][120] __attribute__((weak_import));
 extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
@@ -1627,6 +1630,17 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
            &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
+    if (&native_touch_step && &native_touch_stage_req) {
+      static const char f_init[] BL_DC_STR = "[touch init] requested=%u completed=%u step=%u\n";
+      DD_PUT(f_init, native_touch_stage_req, native_touch_stage_done, native_touch_step);
+    }
+    if (&native_touch_error && native_touch_error && &native_touch_trace) {
+      static const char f_reply[] BL_DC_STR = "[touch response] %.119s\n";
+      // Row 4 records download polls and reset status. Rows 5 and 6 record the last four SPI transfers.
+      for (unsigned row = 4; row <= 6; ++row) {
+        if (native_touch_trace[row][0]) DD_PUT(f_reply, native_touch_trace[row]);
+      }
+    }
   }
 #pragma clang diagnostic pop
   text[len] = 0;
