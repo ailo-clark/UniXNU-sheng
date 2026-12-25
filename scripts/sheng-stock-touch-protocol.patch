@@ -1,0 +1,114 @@
+diff --git a/NvtProtocol.c b/NvtProtocol.c
+--- a/NvtProtocol.c
++++ b/NvtProtocol.c
+@@ -15,12 +15,7 @@
+     .g_ilm_checksum=0x1FB500, .g_dlm_checksum=0x1FB504, .r_ilm_checksum=0x1FB520, .r_dlm_checksum=0x1FB524,
+     .bld_ilm_dlm_crc=0x1FB533, .enb_casc={0x1FB12C,0x01}};
+ static const struct nvt_map map_cascade = {
+-    .name="NT36532-cascade", .event_buf=0x125800, .boot_rdy=0x1FB50D, .tx_auto_copy_en=0x1FC925, .spi_dma_tx_info=0x1FC914,
+-    .ilm_des=0x1FB528, .ilm_length=0x1FB518, .dlm_des=0x1FB52C, .dlm_length=0x1FB530,
+-    .g_ilm_checksum=0x1FB500, .g_dlm_checksum=0x1FB504, .r_ilm_checksum=0x1FB520, .r_dlm_checksum=0x1FB524,
+-    .bld_ilm_dlm_crc=0x1FB533, .enb_casc={0x1FB12C,0x01}};
+-static const struct nvt_map map_e_cascade = {
+-    .name="NT36532E-cascade", .event_buf=0x11C400, .boot_rdy=0x1FB50D, .tx_auto_copy_en=0x1FC925, .spi_dma_tx_info=0x1FC914,
++    .name="NT36532-cascade", .event_buf=0x11C400, .boot_rdy=0x1FB50D, .tx_auto_copy_en=0x1FC925, .spi_dma_tx_info=0x1FC914,
+     .ilm_des=0x1FB528, .ilm_length=0x1FB518, .dlm_des=0x1FB52C, .dlm_length=0x1FB530,
+     .g_ilm_checksum=0x1FB500, .g_dlm_checksum=0x1FB504, .r_ilm_checksum=0x1FB520, .r_dlm_checksum=0x1FB524,
+     .bld_ilm_dlm_crc=0x1FB533, .enb_casc={0x1FB12C,0x01}};
+@@ -158,9 +153,11 @@
+     return NVT_ERR_TIMEOUT;
+ }
+ static int fw_crc_enable(struct nvt_chip *c) {
+-    uint8_t clear[7]={0};int r;
+-    if ((r=nvt_write(c,c->map->event_buf+EVENT_RESET_COMPLETE,clear,sizeof(clear)))) return r;
+-    return nvt_write_byte(c,c->map->event_buf+EVENT_HOST_CMD,HOST_CMD_ENABLE_FW_CRC);
++    uint8_t clear[6]={0};
++    const uint8_t command[]={HOST_CMD_ENABLE_FW_CRC,0x00};
++    int r=nvt_write(c,c->map->event_buf+EVENT_RESET_COMPLETE,clear,sizeof clear);
++    if (r) return r;
++    return nvt_write(c,c->map->event_buf+EVENT_HOST_CMD,command,sizeof command);
+ }
+ static int check_reset_state(struct nvt_chip *c) {
+     unsigned max=c->reset_retries?c->reset_retries:10;
+@@ -192,14 +189,14 @@
+         matched=(id[3]==0x32 && id[4]==0x65 && id[5]==0x03);
+         if (!matched) delay(c,10);
+     }
+-    int matches_e=(id[0]==0x0e && id[3]==0x32 && id[4]==0x65 && id[5]==0x03);
+     if (!matched) return NVT_ERR_CHIP;
+     uint8_t casc=0;
+     if ((r=nvt_read(c,map_single.enb_casc.addr,&casc,1))) return r;
+     // nvt_ts_check_chip_ver_trim: ENB_CASC bit set = "Single Chip" (mmap), clear = "Cascade Chip" (mmap_casc).
+     c->cascade=(casc&map_single.enb_casc.mask)==0;
+-    if (matches_e) c->map=c->cascade?&map_e_cascade:&map_single;
+-    else c->map=c->cascade?&map_cascade:&map_single;
++    // The stock sheng driver matches the last three trim bytes and uses only ENB_CASC
++    // to select the event buffer. Both 0x0e and 0x20 can use the cascade map.
++    c->map=c->cascade?&map_cascade:&map_single;
+     return 0;
+ }
+ 
+diff --git a/Test/nvt-protocol.c b/Test/nvt-protocol.c
+--- a/Test/nvt-protocol.c
++++ b/Test/nvt-protocol.c
+@@ -30,7 +30,15 @@
+     }
+     if(addr<=0x1FB43E && 0x1FB43E<addr+n && mem[0x1FB43E]==0x69){++bootloader_resets;crc_enabled=0;mem[0x125800+0x60]=0;mem[0x11C400+0x60]=0;}
+     if(addr<=0x1FC925 && 0x1FC925<addr+n && mem[0x1FC925]==0x56)auto_copy_polls=3;
+-    if(addr==0x11C400+0x50 && d[0]==0xae)crc_enabled=1;
++    const uint32_t event=(mem[0x1FB12C]&1)?0x125800:0x11C400;
++    if(addr==event+0x60){
++        assert(n==6);
++        for(size_t i=0;i<n;++i)assert(d[i]==0);
++    }
++    if(addr==event+0x50 && d[0]==0xae){
++        assert(n==2 && d[1]==0x00);
++        crc_enabled=1;
++    }
+     if(addr==0x11C400+0x50 && n==5 && d[0]==0xbf){mem[addr]=cmd_busy_polls?0xbf:0;if(!cmd_busy_polls&&seq_log_n<8)seq_log[seq_log_n++]=d[1];}
+     if(addr==0x113718&&seq_log_n<8)seq_log[seq_log_n++]=addr;
+     if(addr<=0x1FB50D && 0x1FB50D<addr+n && mem[0x1FB50D]==1) {
+@@ -40,7 +48,7 @@
+         int ok=crc_enabled && !fail_boot_rdy
+             && nvt_crc32_words(mem+ilm_des,ilm_len,MEM_SIZE-ilm_des)==g_ilm
+             && nvt_crc32_words(mem+dlm_des,dlm_len,MEM_SIZE-dlm_des)==g_dlm;
+-        if(ok){mem[0x11C400+0x60]=0xa0;mem[0x125800+0x60]=0xa0;}
++        if(ok)mem[event+0x60]=0xa0;
+     }
+ }
+ static int xfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t len){
+@@ -88,11 +96,17 @@
+     assert(!memcmp(mem+0x123456,pattern,sizeof(pattern)));   // burst crosses 128-byte page boundaries in the chip
+     uint8_t back[300];assert(!nvt_read(&chip,0x123456,back,sizeof(back)));assert(!memcmp(back,pattern,sizeof(back)));
+     assert(nvt_write(&chip,0x10,pattern,0)==NVT_ERR_PARAM&&nvt_read(&chip,0x10,back,NVT_READ_MAX+1)==NVT_ERR_PARAM);
+-    // 2. Identification: NT36532E id with ENB_CASC clear selects the NT36532E cascade map (vendor: set = single chip).
+-    model_reset();assert(!nvt_identify(&chip));assert(chip.cascade&&chip.map->event_buf==0x11C400&&bootloader_resets==1);
+-    assert(eng_resets==1 && id_writes==6);   // engine reset once; the 7-byte address write targets the six read-only id bytes
+-    model_reset();mem[0x1FB12C]=1;assert(!nvt_identify(&chip));assert(!chip.cascade&&chip.map->event_buf==0x125800);   // bit set = Single Chip
+-    model_reset();mem[0x1FB104]=0x11;assert(!nvt_identify(&chip));assert(chip.cascade&&chip.map->event_buf==0x125800);
++    // 2. The stock map follows ENB_CASC for every supported trim ID suffix.
++    const uint8_t trim_prefixes[]={0x0e,0x11,0x20};
++    for(size_t i=0;i<sizeof trim_prefixes;++i){
++        model_reset();mem[0x1FB104]=trim_prefixes[i];
++        assert(!nvt_identify(&chip));
++        assert(chip.cascade&&chip.map->event_buf==0x11C400&&bootloader_resets==1);
++        assert(eng_resets==1&&id_writes==6);
++        model_reset();mem[0x1FB104]=trim_prefixes[i];mem[0x1FB12C]=1;
++        assert(!nvt_identify(&chip));
++        assert(!chip.cascade&&chip.map->event_buf==0x125800);
++    }
+     model_reset();mem[0x1FB107]=0x00;assert(nvt_identify(&chip)==NVT_ERR_CHIP);assert(bootloader_resets==5);   // five attempts, as the vendor loop
+     model_reset();bus_fault_at=3;assert(nvt_identify(&chip)==NVT_ERR_BUS);
+     // 3. Frame read and matrix extraction.
+@@ -153,9 +167,9 @@
+     assert(!strcmp(fw.part[0].name,"ILM")&&!strcmp(fw.part[1].name,"DLM"));
+     printf("firmware: %zu bytes, %u partitions, cascade header %d, ILM %u@0x%x DLM %u@0x%x\n",size,fw.count,fw.cascade_2nd_header,
+         fw.part[0].size,fw.part[0].sram_addr,fw.part[1].size,fw.part[1].sram_addr);
+-    model_reset();assert(!nvt_identify(&chip));
++    model_reset();mem[0x1FB104]=0x20;assert(!nvt_identify(&chip));
+     assert(!nvt_download_firmware(&chip,&fw));
+-    assert(mem[0x11C400+0x60]==0xa0&&boot_rdy_writes==1&&crc_enabled);
++    assert(mem[0x11C400+0x60]==0xa0&&mem[0x125800+0x60]==0&&boot_rdy_writes==1&&crc_enabled);
+     assert(!memcmp(mem+fw.part[0].sram_addr,fwdata+fw.part[0].bin_addr,fw.part[0].size));
+     assert(!memcmp(mem+fw.part[1].sram_addr,fwdata+fw.part[1].bin_addr,fw.part[1].size));
+     for(unsigned i=0;i<fw.count;++i)if(fw.part[i].size)assert(!memcmp(mem+fw.part[i].sram_addr,fwdata+fw.part[i].bin_addr,fw.part[i].size));
